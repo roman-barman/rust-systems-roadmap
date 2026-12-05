@@ -1,12 +1,17 @@
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 pub fn block_on<T>(future: impl Future<Output = T>) -> T {
     let thread_waker = Arc::new(ThreadWaker {
         thread: std::thread::current(),
     });
-    let waker = Waker::from(thread_waker);
+    let thread_waker_ptr = Arc::into_raw(thread_waker) as *const ();
+    let raw_waker = RawWaker::new(thread_waker_ptr, &THREAD_WAKER_VTABLE);
+    // SAFETY: The pointer is obtained from into_raw and carries a single strong reference.
+    // The four functions manage the counter consistently (invariant).
+    // ThreadWaker can be used from any thread because its only field, the thread handle, is thread-safe.
+    let waker = unsafe { Waker::from_raw(raw_waker) };
     let mut cx = Context::from_waker(&waker);
     let mut pinned_future = pin!(future);
     loop {
@@ -21,13 +26,47 @@ struct ThreadWaker {
     thread: std::thread::Thread,
 }
 
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+static THREAD_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    ThreadWaker::clone,
+    ThreadWaker::wake,
+    ThreadWaker::wake_by_ref,
+    ThreadWaker::drop,
+);
+
+impl ThreadWaker {
+    unsafe fn clone(ptr: *const ()) -> RawWaker {
+        let thread_waker_ptr = ptr as *const ThreadWaker;
+        // SAFETY: the pointer is obtained from into_raw for Arc with ThreadWaker,
+        // and the cloned waker owns one strong reference, so the object is alive
+        unsafe { Arc::increment_strong_count(thread_waker_ptr) };
+        RawWaker::new(ptr, &THREAD_WAKER_VTABLE)
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.thread.unpark();
+    unsafe fn wake(ptr: *const ()) {
+        let thread_waker_ptr = ptr as *const ThreadWaker;
+        // SAFETY: pointer obtained from into_raw for Arc with ThreadWaker.
+        // Wake consumes waker, after this call it will not be used again,
+        // so its strong reference goes to the collected Arc and will not be freed again.
+        let thread_waker = unsafe { Arc::from_raw(thread_waker_ptr) };
+        thread_waker.thread.unpark();
+    }
+
+    unsafe fn wake_by_ref(ptr: *const ()) {
+        let thread_waker_ptr = ptr as *const ThreadWaker;
+        // SAFETY: pointer obtained from into_raw for Arc with ThreadWaker.
+        // The waker through which the call came is alive for the duration of the call
+        // and owns a strong reference, so the object will not be freed as long as this reference exists.
+        // Read-only access.
+        let thread_waker = unsafe { &*thread_waker_ptr };
+        thread_waker.thread.unpark();
+    }
+
+    unsafe fn drop(ptr: *const ()) {
+        let thread_waker_ptr = ptr as *const ThreadWaker;
+        // SAFETY: the pointer is obtained from into_raw for an Arc with a ThreadWaker.
+        // This waker instance is destroyed and will not be used again,
+        // so its strong reference is freed exactly once
+        unsafe { Arc::decrement_strong_count(thread_waker_ptr) };
     }
 }
 
