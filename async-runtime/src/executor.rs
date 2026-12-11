@@ -147,12 +147,17 @@ impl Executor {
         }
     }
 
-    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let task = Arc::new(Task {
+    fn spawner(&self) -> Spawner {
+        Spawner {
             shared: Arc::clone(&self.shared),
-            future: Mutex::new(Some(Box::pin(future))),
-        });
-        self.shared.schedule(task);
+        }
+    }
+
+    fn spawn<T: Send + 'static>(
+        &self,
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        self.spawner().spawn(future)
     }
 
     fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
@@ -182,6 +187,68 @@ impl Executor {
     }
 }
 
+struct JoinState<T> {
+    result: Option<T>,
+    waker: Option<Waker>,
+}
+
+struct JoinHandle<T> {
+    state: Arc<Mutex<JoinState<T>>>,
+}
+
+impl<T> Future for JoinHandle<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
+        }
+        if !state
+            .waker
+            .as_ref()
+            .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            state.waker = Some(cx.waker().clone());
+        }
+
+        Poll::Pending
+    }
+}
+
+#[derive(Clone)]
+struct Spawner {
+    shared: Arc<Shared>,
+}
+
+impl Spawner {
+    fn spawn<T: Send + 'static>(
+        &self,
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        let state = Arc::new(Mutex::new(JoinState {
+            waker: None,
+            result: None,
+        }));
+        let state_clone = Arc::clone(&state);
+        let future_wrapper = async move {
+            let result = future.await;
+            let mut state = state_clone.lock().unwrap();
+            state.result = Some(result);
+            let waker = state.waker.take();
+            drop(state);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        };
+        let task = Arc::new(Task {
+            shared: Arc::clone(&self.shared),
+            future: Mutex::new(Some(Box::pin(future_wrapper))),
+        });
+        self.shared.schedule(task);
+        JoinHandle { state }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +261,7 @@ mod tests {
     fn assert_send_sync() {
         send_sync_object::<Task>();
         send_sync_object::<ThreadWaker>();
+        send_sync_object::<Spawner>();
     }
 
     struct YieldOnce {
@@ -432,5 +500,82 @@ mod tests {
         });
 
         assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn join_handle_returns_value() {
+        let executor = Executor::new();
+        let handle = executor.spawn(async { 42 });
+
+        assert_eq!(executor.block_on(handle), 42);
+    }
+
+    #[test]
+    fn join_handle_ready_before_await() {
+        let executor = Executor::new();
+        let handle = executor.spawn(async { 42 });
+
+        let result = executor.block_on(async {
+            YieldOnce::new().await;
+            handle.await
+        });
+
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn multiple_join_handles() {
+        let executor = Executor::new();
+        let handle1 = executor.spawn(async { 42 });
+        let handle2 = executor.spawn(async { 24 });
+
+        let result = executor.block_on(async {
+            let result1 = handle1.await;
+            let result2 = handle2.await;
+            (result1, result2)
+        });
+
+        assert_eq!(result, (42, 24));
+    }
+
+    #[test]
+    fn task_awaits_another_task() {
+        let executor = Executor::new();
+        let handle1 = executor.spawn(async {
+            YieldOnce::new().await;
+            42
+        });
+        let handle2 = executor.spawn(async { handle1.await + 1 });
+
+        let result = executor.block_on(handle2);
+
+        assert_eq!(result, 43);
+    }
+
+    #[test]
+    fn join_handle_with_timer() {
+        let executor = Executor::new();
+        let start = Instant::now();
+        let timer_duration = Duration::from_millis(100);
+        let handle = executor.spawn(async move {
+            ThreadTimer::new(timer_duration).await;
+            42
+        });
+
+        let result = executor.block_on(handle);
+
+        assert_eq!(result, 42);
+        assert!(start.elapsed() >= timer_duration);
+    }
+
+    #[test]
+    fn spawn_from_task() {
+        let executor = Executor::new();
+        let spawner = executor.spawner();
+        let handle = executor.spawn(async move { spawner.spawn(async { 42 }).await });
+
+        let result = executor.block_on(handle);
+
+        assert_eq!(result, 42);
     }
 }
